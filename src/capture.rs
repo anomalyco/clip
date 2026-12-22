@@ -254,7 +254,13 @@ pub fn start(dir: &Path, target: Target, opts: Options) -> Result<(Recording, [f
     // A window's filter hears only that window's app, but System audio is what the Mac plays:
     // the sound comes from a second stream, of the display.
     if opts.system_audio && matches!(target, Target::Window { .. }) {
-        let (stream, file) = start_window_with_sound(&path, &filter, &config, &*display_filter(pointer_display())?, (even(w), even(h)), opts)?;
+        // The plain display, with nothing left out, Clip included: a display stream that
+        // excludes windows, running beside the window's, made macOS wash out random frames of
+        // a translucent window (12% whiter, a flicker) once the picker had been open. Its
+        // picture is thrown away, and excludesCurrentProcessAudio keeps Clip's sounds out.
+        let display = display_for(pointer_display())?;
+        let hearing = unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::new()) };
+        let (stream, file) = start_window_with_sound(&path, &filter, &config, &hearing, (even(w), even(h)), opts)?;
         return Ok((Recording { stream, file, path }, frame));
     }
 
