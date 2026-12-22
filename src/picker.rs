@@ -37,9 +37,10 @@ pub struct Win {
     pub rect: [f32; 4],
 }
 
-/// Windows on screen, front to back, in `display`'s local points.
+/// Windows on screen that can be clicked, front to back, in `display`'s local points.
 fn windows(display: [f64; 4]) -> Vec<Win> {
     crate::windows::on_screen(40.0).into_iter()
+        .filter(crate::windows::takes_clicks)
         .map(|w| Win { id: w.id, rect: [(w.rect[0] - display[0]) as f32, (w.rect[1] - display[1]) as f32, w.rect[2] as f32, w.rect[3] as f32] })
         .collect()
 }
