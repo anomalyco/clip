@@ -26,12 +26,12 @@ use std::time::Duration;
 /// CMSampleBufferRef, CVPixelBufferRef and CVPixelBufferPoolRef, opaque, with the encodings
 /// AVFoundation declares so `msg_send!` can check them.
 #[repr(C)]
-struct Sample { _private: [u8; 0] }
+pub(crate) struct Sample { _private: [u8; 0] }
 unsafe impl RefEncode for Sample {
     const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("opaqueCMSampleBuffer", &[]));
 }
 #[repr(C)]
-struct PixelBuffer { _private: [u8; 0] }
+pub(crate) struct PixelBuffer { _private: [u8; 0] }
 unsafe impl RefEncode for PixelBuffer {
     const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CVBuffer", &[]));
 }
@@ -46,8 +46,8 @@ unsafe extern "C" {}
 
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {
-    fn CMSampleBufferGetPresentationTimeStamp(sample: *const Sample) -> CMTime;
-    fn CMSampleBufferGetImageBuffer(sample: *const Sample) -> *mut PixelBuffer;
+    pub(crate) fn CMSampleBufferGetPresentationTimeStamp(sample: *const Sample) -> CMTime;
+    pub(crate) fn CMSampleBufferGetImageBuffer(sample: *const Sample) -> *mut PixelBuffer;
     fn CVPixelBufferLockBaseAddress(buffer: *mut PixelBuffer, flags: u64) -> i32;
     fn CVPixelBufferUnlockBaseAddress(buffer: *mut PixelBuffer, flags: u64) -> i32;
     fn CVPixelBufferGetBaseAddress(buffer: *mut PixelBuffer) -> *mut c_void;
@@ -57,29 +57,29 @@ unsafe extern "C" {
     fn CVPixelBufferPoolCreatePixelBuffer(allocator: *const c_void, pool: *mut Pool, out: *mut *mut PixelBuffer) -> i32;
     fn CVPixelBufferPoolCreate(allocator: *const c_void, pool_attributes: *const AnyObject, buffer_attributes: *const AnyObject, out: *mut *mut Pool) -> i32;
     fn CVPixelBufferPoolRelease(pool: *mut Pool);
-    fn CFRelease(cf: *const c_void);
+    pub(crate) fn CFRelease(cf: *const c_void);
 }
 
 const BGRA: i64 = 0x4247_5241; // 'BGRA'
 const LPCM: i64 = 0x6C70_636D; // 'lpcm'
-const AAC: i64 = 0x6161_6320; // 'aac '
+pub(crate) const AAC: i64 = 0x6161_6320; // 'aac '
 const READ_ONLY: u64 = 1;
-const WRITER_COMPLETED: isize = 2;
+pub(crate) const WRITER_COMPLETED: isize = 2;
 const WRITER_FAILED: isize = 3;
 /// Above this, H.264 has no level: HEVC.
 const H264_MAX: (u32, u32) = (4096, 2304);
 /// Standard quality, in bits a pixel a frame: about what Apple's highest-quality preset spent.
 const STANDARD_BITS: f64 = 0.08;
 
-fn ns(s: &str) -> Retained<NSString> {
+pub(crate) fn ns(s: &str) -> Retained<NSString> {
     NSString::from_str(s)
 }
 
-fn num(v: i64) -> Retained<AnyObject> {
+pub(crate) fn num(v: i64) -> Retained<AnyObject> {
     unsafe { msg_send![class!(NSNumber), numberWithLongLong: v] }
 }
 
-fn dict(pairs: &[(&NSString, &AnyObject)]) -> Retained<AnyObject> {
+pub(crate) fn dict(pairs: &[(&NSString, &AnyObject)]) -> Retained<AnyObject> {
     unsafe {
         let d: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), dictionary];
         for (k, v) in pairs { let _: () = msg_send![&d, setObject: *v, forKey: *k]; }
@@ -87,11 +87,11 @@ fn dict(pairs: &[(&NSString, &AnyObject)]) -> Retained<AnyObject> {
     }
 }
 
-fn key(k: Option<&'static NSString>) -> &'static NSString {
+pub(crate) fn key(k: Option<&'static NSString>) -> &'static NSString {
     k.expect("AVFoundation key")
 }
 
-fn seconds(t: CMTime) -> f64 {
+pub(crate) fn seconds(t: CMTime) -> f64 {
     if t.timescale > 0 { t.value as f64 / t.timescale as f64 } else { 0.0 }
 }
 

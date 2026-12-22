@@ -36,6 +36,7 @@ mod ui;
 #[cfg(target_os = "macos")] mod menubar;
 #[cfg(target_os = "linux")] #[path = "menubar_linux.rs"] mod menubar;
 #[cfg(windows)] #[path = "menubar_windows.rs"] mod menubar;
+#[cfg(target_os = "macos")] mod movie;
 #[cfg(target_os = "macos")] mod permissions;
 #[cfg(target_os = "linux")] #[path = "permissions_linux.rs"] mod permissions;
 #[cfg(windows)] #[path = "permissions_windows.rs"] mod permissions;

@@ -1,8 +1,10 @@
 //! Record the display under the pointer to a movie with ScreenCaptureKit's SCRecordingOutput
 //! (macOS 15+): Apple encodes and writes the file, so no frame passes through this process.
+//! The exception is one window with system audio, which takes two streams (src/movie.rs).
 //! Clip's own windows (the review window, the recording pill) are left out of the capture.
 
 use block2::RcBlock;
+use crate::movie::Movie;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, Message, define_class};
@@ -10,7 +12,7 @@ use objc2_core_media::CMTime;
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString, NSURL};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCRecordingOutput, SCRecordingOutputConfiguration, SCRecordingOutputDelegate,
-    SCShareableContent, SCStream, SCStreamConfiguration,
+    SCShareableContent, SCStream, SCStreamConfiguration, SCStreamOutputType,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
@@ -35,6 +37,9 @@ unsafe extern "C" {
     fn CGGetDisplaysWithPoint(point: CGPoint, max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGMainDisplayID() -> u32;
 }
+
+/// The display with the menu bar, whose corner global points start from.
+pub fn main_display() -> u32 { unsafe { CGMainDisplayID() } }
 
 /// The display the pointer is on.
 pub fn pointer_display() -> u32 {
@@ -86,10 +91,19 @@ impl Watcher {
 /// A recording in progress. `stop` finishes the file.
 pub struct Recording {
     stream: Retained<SCStream>,
-    _output: Retained<SCRecordingOutput>,
-    _watcher: Retained<Watcher>,
-    finished: mpsc::Receiver<Result<(), String>>,
+    file: File,
     pub path: PathBuf,
+}
+
+/// Who writes the movie.
+enum File {
+    Apple {
+        _output: Retained<SCRecordingOutput>,
+        _watcher: Retained<Watcher>,
+        finished: mpsc::Receiver<Result<(), String>>,
+    },
+    /// Clip, from the window's stream and a second one that hears the whole Mac.
+    Clip { movie: Movie, sound: Retained<SCStream> },
 }
 
 // SAFETY: SCStream is stopped from one thread at a time; ScreenCaptureKit calls the watcher on its own queue.
@@ -236,6 +250,14 @@ pub fn start(dir: &Path, target: Target, opts: Options) -> Result<(Recording, [f
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
     let path = dir.join(format!("raw-{stamp}.mov"));
+
+    // A window's filter hears only that window's app, but System audio is what the Mac plays:
+    // the sound comes from a second stream, of the display.
+    if opts.system_audio && matches!(target, Target::Window { .. }) {
+        let (stream, file) = start_window_with_sound(&path, &filter, &config, &*display_filter(pointer_display())?, (even(w), even(h)), opts)?;
+        return Ok((Recording { stream, file, path }, frame));
+    }
+
     let url = NSURL::fileURLWithPath(&NSString::from_str(path.to_str().ok_or("path")?));
     let rec_config = unsafe { SCRecordingOutputConfiguration::new() };
     unsafe {
@@ -251,22 +273,74 @@ pub fn start(dir: &Path, target: Target, opts: Options) -> Result<(Recording, [f
     };
     let stream = unsafe { SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &config, None) };
     unsafe { stream.addRecordingOutput_error(&output) }.map_err(|e| format!("recording output: {}", e.localizedDescription()))?;
+    begin(&stream)?;
+    Ok((Recording { stream, file: File::Apple { _output: output, _watcher: watcher, finished }, path }, frame))
+}
+
+fn begin(stream: &SCStream) -> Result<(), StartError> {
     let (tx, rx) = mpsc::channel();
     unsafe { stream.startCaptureWithCompletionHandler(Some(&completion(tx))) };
-    wait_for(&rx, "start capture")?;
-    Ok((Recording { stream, _output: output, _watcher: watcher, finished, path }, frame))
+    wait_for(&rx, "start capture")
+}
+
+fn end(stream: &SCStream) -> Result<(), StartError> {
+    let (tx, rx) = mpsc::channel();
+    unsafe { stream.stopCaptureWithCompletionHandler(Some(&completion(tx))) };
+    wait_for(&rx, "stop capture")
+}
+
+/// Records `window` (with `config`, of `size` pixels) to `path`, with the sound `display` hears.
+fn start_window_with_sound(
+    path: &Path, window: &SCContentFilter, config: &SCStreamConfiguration, display: &SCContentFilter, size: (usize, usize), opts: Options,
+) -> Result<(Retained<SCStream>, File), StartError> {
+    let hears = unsafe { SCStreamConfiguration::new() };
+    unsafe {
+        // Every stream has a picture; nobody looks at this one's.
+        hears.setWidth(2);
+        hears.setHeight(2);
+        hears.setMinimumFrameInterval(CMTime::new(1, 1));
+        hears.setCapturesAudio(true);
+        hears.setExcludesCurrentProcessAudio(true);
+        config.setCapturesAudio(false);
+        // The encoder holds frames for a moment, out of the same pool the capture fills.
+        config.setQueueDepth(6);
+    }
+    let movie = Movie::create(path, size, FPS, opts.microphone)?;
+    let stream = |filter: &SCContentFilter, config: &SCStreamConfiguration| unsafe {
+        SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), filter, config, None)
+    };
+    let (picture, sound) = (stream(window, config), stream(display, &hears));
+    movie.listen(&picture, SCStreamOutputType::Screen)?;
+    if opts.microphone { movie.listen(&picture, SCStreamOutputType::Microphone)? }
+    movie.listen(&sound, SCStreamOutputType::Audio)?;
+    // The sound first, so it's already playing in when the first frame starts the movie.
+    begin(&sound)?;
+    if let Err(e) = begin(&picture) {
+        let _ = end(&sound);
+        return Err(e);
+    }
+    Ok((picture, File::Clip { movie, sound }))
 }
 
 impl Recording {
     /// Stop and wait for the movie to be written. Returns its path.
     pub fn stop(self) -> Result<PathBuf, String> {
-        let (tx, rx) = mpsc::channel();
-        unsafe { self.stream.stopCaptureWithCompletionHandler(Some(&completion(tx))) };
-        wait_for(&rx, "stop capture").map_err(|e| e.to_string())?;
-        match self.finished.recv_timeout(TIMEOUT) {
-            Ok(Ok(())) => Ok(self.path),
-            Ok(Err(e)) => Err(format!("recording failed: {e}")),
-            Err(_) => Err("the recording didn't finish writing".into()),
+        match &self.file {
+            File::Apple { finished, .. } => {
+                end(&self.stream).map_err(|e| e.to_string())?;
+                match finished.recv_timeout(TIMEOUT) {
+                    Ok(Ok(())) => Ok(self.path),
+                    Ok(Err(e)) => Err(format!("recording failed: {e}")),
+                    Err(_) => Err("the recording didn't finish writing".into()),
+                }
+            }
+            File::Clip { movie, sound } => {
+                let written = movie.finish(TIMEOUT);
+                // The movie is closed by now; a stream that had already ended (its window
+                // closed) is no reason to lose it.
+                let _ = (end(&self.stream), end(sound));
+                written.map(|()| self.path)
+            }
         }
     }
 }

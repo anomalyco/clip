@@ -24,6 +24,34 @@ pub struct Info {
     pub app: String,
     pub title: String,
     pub rect: [f64; 4],
+    /// The window right in front of it, on any layer (0: none).
+    pub above: u32,
+}
+
+/// Whether clicks reach a window. An overlay that ignores the mouse (an automation tool's or
+/// a screen annotator's, invisible until it draws) lies over the whole screen like any other
+/// window, but nobody pointing at the screen means it. The window server knows: asked who
+/// gets a click, looking from just behind the window in front, it names what's under the
+/// overlay instead. Main thread only (elsewhere it answers true).
+#[cfg(target_os = "macos")]
+pub fn takes_clicks(w: &Info) -> bool {
+    use objc2::{class, msg_send};
+    use objc2_core_foundation::CGPoint;
+    if objc2::MainThreadMarker::new().is_none() { return true }
+    // AppKit's points go up from the main display's bottom-left corner.
+    let height = crate::picker::display_bounds(crate::capture::main_display())[3];
+    let [x, y, width, h] = w.rect;
+    // Several points: a real window can have a see-through hole at one of them.
+    [(0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().any(|(fx, fy)| {
+        let at = CGPoint::new(x + width * fx, height - (y + h * fy));
+        let hit: isize = unsafe { msg_send![class!(NSWindow), windowNumberAtPoint: at, belowWindowWithWindowNumber: w.above as isize] };
+        hit == w.id as isize
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn takes_clicks(_w: &Info) -> bool {
+    true
 }
 
 /// Normal (layer 0) windows on screen, front to back, at least `min` points on each side,
@@ -45,14 +73,17 @@ pub fn on_screen(min: f64) -> Vec<Info> {
         let text = |d: &NSDictionary<NSString, AnyObject>, k: &str| -> String {
             get(d, k).map(|v| (*(Retained::as_ptr(&v) as *const NSString)).to_string()).unwrap_or_default()
         };
+        let mut front = 0;
         list.iter().filter_map(|d| {
+            let id = num(&d, "kCGWindowNumber")? as u32;
+            let above = std::mem::replace(&mut front, id);
             let pid = num(&d, "kCGWindowOwnerPID")? as i64;
             if num(&d, "kCGWindowLayer")? != 0.0 || pid == me { return None }
             let b = get(&d, "kCGWindowBounds")?;
             let b: &NSDictionary<NSString, AnyObject> = &*(Retained::as_ptr(&b) as *const NSDictionary<NSString, AnyObject>);
             let (x, y, w, h) = (num(b, "X")?, num(b, "Y")?, num(b, "Width")?, num(b, "Height")?);
             if w < min || h < min { return None }
-            Some(Info { id: num(&d, "kCGWindowNumber")? as u32, pid: pid as i32, app: text(&d, "kCGWindowOwnerName"), title: text(&d, "kCGWindowName"), rect: [x, y, w, h] })
+            Some(Info { id, above, pid: pid as i32, app: text(&d, "kCGWindowOwnerName"), title: text(&d, "kCGWindowName"), rect: [x, y, w, h] })
         }).collect()
     }
 }
